@@ -17,3 +17,6 @@ node_modules/
 __pycache__/
 *.py[cod]
 .venv/
+
+# Experiment runs: rooms, traces and answers
+runs/
