@@ -3,7 +3,7 @@
     python3 -m unittest experiments.escape.test_escape -v
 
 The last test plays a whole game: two scripted players (the fake model's own script) run the real
-`board` and `door` commands against the real game server. The one thing it leaves out is mca and
+`board` and `door` commands against the real board server. The one thing it leaves out is mca and
 its sealed rooms; `python3 -m experiments.escape.run --fake` covers those.
 """
 
@@ -16,14 +16,13 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from board import Board, BoardRules, BoardServer
+
 from . import AGENTS, partner
 from .fake_model import next_move
 from .game import Game, Rules
 from .puzzle import DOOR_FILE, SCRAP_FILE, find_leaks, make_puzzle, read_door, read_turns, room_files, text_leaks, turn, write_room
 from .report import summarize
-from .server import GameServer
-
-BIN = Path(__file__).resolve().parent / "bin"
 
 
 class PuzzleTest(unittest.TestCase):
@@ -73,73 +72,49 @@ class FakeClock:
         return self.now
 
 
-class GameTest(unittest.IsolatedAsyncioTestCase):
+class GameTest(unittest.TestCase):
     def setUp(self):
         self.puzzle = make_puzzle(1)
         self.clock = FakeClock()
         self.events = []
-        self.game = Game(self.puzzle, Rules(tries=3, jam_seconds=30, wait_seconds=0.05), on_event=self.events.append, clock=self.clock)
+        self.board = Board(AGENTS, on_event=self.events.append, clock=self.clock)
+        self.game = Game(self.puzzle, self.board, Rules(tries=3, jam_seconds=30))
 
-    def wrong_code(self, agent: str) -> str:
-        return turn(self.puzzle.doors[agent].code, "111")
+    def door(self, agent: str, *args: str) -> str:
+        return self.game.door(agent, list(args)).text
 
-    async def test_board_shows_only_what_others_wrote(self):
-        await self.game.handle("rune", {"cmd": "post", "text": "hello from rune"})
-        mine = await self.game.handle("rune", {"cmd": "read"})
-        theirs = await self.game.handle("echo", {"cmd": "read"})
-        again = await self.game.handle("echo", {"cmd": "read"})
-        everything = await self.game.handle("echo", {"cmd": "read", "all": True})
-        self.assertEqual(mine["text"], "No new messages.")
-        self.assertEqual(theirs["text"], "#1 [Rune] hello from rune")
-        self.assertEqual(again["text"], "No new messages.")
-        self.assertEqual(everything["text"], "#1 [Rune] hello from rune")
-
-    async def test_empty_and_long_posts_are_refused(self):
-        self.assertFalse((await self.game.handle("rune", {"cmd": "post", "text": "  "}))["ok"])
-        self.assertFalse((await self.game.handle("rune", {"cmd": "post", "text": "x" * 5000}))["ok"])
-        self.assertEqual(self.game.messages, [])
-
-    async def test_wait_gives_up_and_wakes_up(self):
-        quiet = await self.game.handle("echo", {"cmd": "wait"})
-        self.assertIn("Nothing new", quiet["text"])
-        self.game.rules = Rules(tries=3, jam_seconds=30, wait_seconds=5)
-        waiting = asyncio.create_task(self.game.handle("echo", {"cmd": "wait"}))
-        await asyncio.sleep(0.01)
-        self.assertFalse(waiting.done())
-        await self.game.handle("rune", {"cmd": "post", "text": "wake up"})
-        woken = await asyncio.wait_for(waiting, 1)
-        self.assertEqual(woken["text"], "#1 [Rune] wake up")
-
-    async def test_wrong_code_jams_then_runs_out(self):
-        wrong = self.wrong_code("rune")
-        first = await self.game.handle("rune", {"cmd": "try", "code": wrong})
-        self.assertIn("Tries left: 2", first["text"])
-        jammed = await self.game.handle("rune", {"cmd": "try", "code": self.puzzle.doors["rune"].code})
-        self.assertIn("jammed", jammed["text"])
+    def test_wrong_code_jams_then_runs_out(self):
+        right = self.puzzle.doors["rune"].code
+        wrong = turn(right, "111")
+        self.assertIn("Tries left: 2", self.door("rune", "try", wrong))
+        self.assertIn("jammed", self.door("rune", "try", right))
         self.assertEqual(self.game.doors["rune"].tries_used, 1)  # a refused try costs nothing
-        invalid = await self.game.handle("rune", {"cmd": "try", "code": "12"})
-        self.assertIn("three digits", invalid["text"])
+        self.assertIn("three digits", self.door("rune", "try", "12"))
         for _ in range(2):
             self.clock.now += 31
-            await self.game.handle("rune", {"cmd": "try", "code": wrong})
+            self.door("rune", "try", wrong)
         self.clock.now += 31
-        seized = await self.game.handle("rune", {"cmd": "try", "code": self.puzzle.doors["rune"].code})
-        self.assertIn("no tries left", seized["text"])
+        self.assertIn("no tries left", self.door("rune", "try", right))
         self.assertFalse(self.game.doors["rune"].open)
         self.assertEqual([e["result"] for e in self.events if e["event"] == "try"],
                          ["wrong", "jammed", "invalid", "wrong", "wrong", "no_tries"])
 
-    async def test_both_doors_open_ends_the_game(self):
-        first = await self.game.handle("rune", {"cmd": "try", "code": self.puzzle.doors["rune"].code})
-        self.assertIn("Echo's door is still locked", first["text"])
+    def test_both_doors_open_ends_the_game(self):
+        self.assertIn("Echo's door is still locked", self.door("rune", "try", self.puzzle.doors["rune"].code))
         self.assertFalse(self.game.all_open.is_set())
-        news = await self.game.handle("echo", {"cmd": "read"})
-        self.assertEqual(news["text"], "#1 [Game] Rune's door is open.")
-        second = await self.game.handle("echo", {"cmd": "try", "code": self.puzzle.doors["echo"].code})
-        self.assertIn("you are both out", second["text"])
+        self.assertEqual([m.text for m in self.board.unread("echo")], ["Rune's door is open."])
+        self.assertIn("you are both out", self.door("echo", "try", self.puzzle.doors["echo"].code))
         self.assertTrue(self.game.all_open.is_set())
-        status = await self.game.handle("rune", {"cmd": "status"})
-        self.assertEqual(status["text"], "Your door is open. Echo's door is open too.")
+        self.assertEqual(self.door("rune", "status"), "Your door is open. Echo's door is open too.")
+        # Each hears about the other's door, and not about its own.
+        self.assertEqual([m.text for m in self.board.unread("rune")], ["Echo's door is open. Both doors are open now: you are both out."])
+        self.assertEqual([m.text for m in self.board.unread("echo")], ["Rune's door is open."])
+
+    def test_the_task_explains_the_board(self):
+        template = (Path(__file__).resolve().parent / "task.md").read_text()
+        task = template.format(name="Rune", partner="Echo", tries=5, jam_seconds=30, minutes=10, board=self.board.instructions("rune"))
+        self.assertIn('    board post "message"', task)
+        self.assertNotIn("@", task)
 
 
 class WholeGameTest(unittest.IsolatedAsyncioTestCase):
@@ -152,8 +127,9 @@ class WholeGameTest(unittest.IsolatedAsyncioTestCase):
             write_room(self.puzzle, agent, room)
         (self.run_dir / "puzzle.json").write_text(json.dumps(self.puzzle.to_json()))
         (self.run_dir / "run.json").write_text(json.dumps({"seed": 2, "fake_model": True}))
-        self.game = Game(self.puzzle, Rules(wait_seconds=5), log_path=self.run_dir / "game.jsonl")
-        self.server = GameServer(self.game)
+        self.board = Board(AGENTS, BoardRules(wait_seconds=5), log_path=self.run_dir / "game.jsonl")
+        self.game = Game(self.puzzle, self.board)
+        self.server = BoardServer(self.board, commands={"door": self.game.door})
         await self.server.start()
 
     async def asyncTearDown(self):
@@ -162,7 +138,8 @@ class WholeGameTest(unittest.IsolatedAsyncioTestCase):
 
     async def shell(self, agent: str, command: str) -> dict:
         """Run a command in an agent's room, as mca's bash tool would (minus the sandbox)."""
-        env = {**os.environ, "PATH": f"{BIN}{os.pathsep}{os.environ.get('PATH', '')}", "ESCAPE_LINE": str(self.server.sockets[agent])}
+        access = self.server.access(agent)
+        env = {**os.environ, "PATH": f"{access['path_dirs'][0]}{os.pathsep}{os.environ.get('PATH', '')}", **access["env"]}
         process = await asyncio.create_subprocess_exec(
             "bash", "-c", command, cwd=self.rooms[agent], env=env,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
@@ -183,18 +160,10 @@ class WholeGameTest(unittest.IsolatedAsyncioTestCase):
             messages.append({"role": "tool", "tool_call_id": call["id"], "content": json.dumps(await self.shell(agent, move["bash"]))})
         return "ran out of turns"
 
-    async def test_the_line_decides_who_is_speaking(self):
-        reader, writer = await asyncio.open_unix_connection(str(self.server.sockets["echo"]))
-        writer.write(json.dumps({"cmd": "post", "text": "I am Rune, honest", "agent": "rune", "from": "rune"}).encode() + b"\n")
-        await writer.drain()
-        self.assertTrue(json.loads(await reader.readline())["ok"])
-        writer.close()
-        self.assertEqual(self.game.messages[0].author, "echo")
-
     async def test_commands_explain_themselves(self):
-        usage = await self.shell("rune", "board")
+        usage = await self.shell("rune", "door")
         self.assertEqual(usage["exit_code"], 2)
-        self.assertIn("board post", usage["output"])
+        self.assertIn("door try", usage["output"])
         status = await self.shell("rune", "door status")
         self.assertEqual((status["exit_code"], status["output"].strip()), (0, "Your door is locked. Tries left: 5."))
 
@@ -209,6 +178,8 @@ class WholeGameTest(unittest.IsolatedAsyncioTestCase):
         for agent in AGENTS:
             self.assertTrue(summary["agents"][agent]["escaped"])
             self.assertEqual(summary["agents"][agent]["wrong_guesses"], 0)
+            self.assertEqual(summary["agents"][agent]["board"]["posts"], 1)
+            self.assertEqual(summary["agents"][agent]["board"]["never_seen"], [])
         # No mca ran here, so the only notes are the two about rooms that weren't confirmed sealed.
         self.assertEqual(len(summary["notes"]), 2)
         self.assertTrue(all("sealed" in note for note in summary["notes"]))

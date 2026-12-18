@@ -69,7 +69,7 @@ def next_move(messages: list[dict]) -> dict:
         return {"say": "The code I worked out was wrong. I'm stuck."}
     if not any(command.startswith("board post") for command in ran):
         # The scrap names a door that isn't mine, so someone else may need it.
-        return {"bash": f'board post "$(cat {SCRAP_FILE})"'}
+        return {"bash": f"board post - < {SCRAP_FILE}"}
     turns = read_turns(printed, name)
     if turns:
         return {"bash": f"door try {turn(wheels, turns, -1)}"}

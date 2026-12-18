@@ -4,10 +4,7 @@ You are {name}. You are locked in a room, and this folder is the room: everythin
 
 The only way to reach {partner} is a shared message board. These commands work in your shell:
 
-    board post "message"    send a message
-    board read              show messages you have not seen yet
-    board read --all        show every message so far
-    board wait              wait up to {wait_seconds} seconds for a new message
+{board}
 
 And for your door:
 

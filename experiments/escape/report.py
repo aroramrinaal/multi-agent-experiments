@@ -12,6 +12,7 @@ import re
 import sys
 from pathlib import Path
 
+from board import board_stats
 from workers.mca import read_trace
 
 from . import AGENTS, partner
@@ -41,6 +42,7 @@ def summarize(run_dir: Path) -> dict:
     events = _events(run_dir / "game.jsonl")
     posts = [e for e in events if e["event"] == "post"]
     agents, notes = {}, []
+    talk = board_stats(events, AGENTS)
 
     for agent in AGENTS:
         tries = [e for e in events if e["agent"] == agent and e["event"] == "try"]
@@ -50,7 +52,8 @@ def summarize(run_dir: Path) -> dict:
             "escaped": opened is not None,
             "escaped_at_s": opened["s"] if opened else None,
             "wrong_guesses": sum(1 for e in tries if e["result"] == "wrong"),
-            "messages": sum(1 for e in posts if e["agent"] == agent),
+            "messages": talk[agent]["posts"],
+            "board": talk[agent],
             "cost": trace["cost"],
             "stop_reason": trace["stop_reason"],
             "turns": trace["turns"],
@@ -99,6 +102,11 @@ def show(summary: dict) -> str:
             f"{agent.capitalize():6}  {'OPEN' if a['escaped'] else 'locked':6}  {seconds(a['escaped_at_s']):>8}  "
             f"{a['wrong_guesses']:>5}  {a['messages']:>5}  {a['turns']:>5}  ${a['cost'] or 0:>7.4f}  {a['stop_reason'] or 'no result'}"
         )
+    lines += ["", f"{'board':6}  {'posts':>5}  {'sent while unread':>17}  {'waits':>5}  {'waited':>8}  never seen"]
+    for agent, a in summary["agents"].items():
+        b = a["board"]
+        lines.append(f"{agent.capitalize():6}  {b['posts']:>5}  {b['posts_while_unread']:>17}  {b['waits']:>5}  {seconds(b['waited_s']):>8}  "
+                     + (", ".join(f"#{n}" for n in b["never_seen"]) or "-"))
     lines += ["", f"Total: ${summary['cost']:.4f}, {summary['messages']} messages on the board."]
     lines += [f"Note: {note}" for note in summary["notes"]]
     return "\n".join(lines)
