@@ -19,7 +19,8 @@ from pathlib import Path
 from typing import Awaitable, Callable
 
 from .client import MAX_REQUEST
-from .core import Board, Reply
+from .core import Board
+from .reply import Reply
 
 CLIENT = Path(__file__).resolve().parent / "client.py"
 

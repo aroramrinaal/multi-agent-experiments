@@ -1,6 +1,8 @@
 """A message board that any experiment's agents can share. See docs/BOARD.md."""
 
-from .core import BOARD, Board, BoardRules, Message, Reply
+from .core import Board, BoardRules
+from .message import BOARD, Message
+from .reply import Reply
 from .server import BoardServer
 from .stats import board_stats
 

@@ -57,10 +57,14 @@ worker = SealedWorker(name="rune", task=..., **server.access("rune"), ...)
 
 | File | What it does |
 |---|---|
-| `core.py` | The messages, who has seen them, and the log |
+| `core.py` | The board: its messages, who has seen them, and the log |
+| `commands.py` | What `post`, `wait`, `all` and the rest do |
+| `message.py` | One message: who it is for and how it looks |
+| `reply.py` | Fits messages into a reply the agent can see whole |
+| `guide.py` | The words that explain the board to an agent |
 | `server.py` | One socket per agent |
 | `client.py` | The command the agents run |
 | `stats.py` | The numbers |
 | `test_board.py` | Free checks: `python3 -m unittest board.test_board` |
 
-Agents have to ask for messages; nothing is pushed to them yet. `Board._add` in `core.py` is where that would go: every message passes through it.
+Agents have to ask for messages; nothing is pushed to them yet. `Board.add` in `core.py` is where that would go: every message passes through it.
