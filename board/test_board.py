@@ -15,7 +15,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from . import Board, BoardRules, BoardServer, Reply, board_stats
+from . import Board, BoardRules, BoardServer, Push, Reply, board_stats
 
 THREE = ("rune", "echo", "kai")
 
@@ -216,7 +216,7 @@ class BoardTest(unittest.IsolatedAsyncioTestCase):
         await self.run_as("rune", "wait")
         stats = board_stats(self.events, THREE)
         self.assertEqual({k: v for k, v in stats["rune"].items() if k != "waited_s"},
-                         {"posts": 3, "posts_while_unread": 2, "waits": 1, "never_seen": [], "never_seen_news": []})
+                         {"posts": 3, "posts_while_unread": 2, "waits": 1, "notes": 0, "never_seen": [], "never_seen_news": []})
         self.assertEqual((stats["echo"]["never_seen"], stats["echo"]["never_seen_news"]), ([], [5]))
         self.assertEqual((stats["kai"]["never_seen"], stats["kai"]["never_seen_news"]), ([1, 2, 3, 4], []))
 
@@ -225,8 +225,144 @@ class BoardTest(unittest.IsolatedAsyncioTestCase):
                {"agent": "echo", "event": "wait", "waited": 7.67, "shown": [2]}, {"agent": "rune", "event": "read", "all": True, "shown": [1, 2]},
                {"agent": "echo", "event": "post", "n": 3}]
         stats = board_stats(log, ("rune", "echo"))
-        self.assertEqual(stats["rune"], {"posts": 1, "posts_while_unread": 1, "waits": 0, "waited_s": 0, "never_seen": [3], "never_seen_news": None})
+        self.assertEqual(stats["rune"], {"posts": 1, "posts_while_unread": 1, "waits": 0, "waited_s": 0, "notes": 0, "never_seen": [3], "never_seen_news": None})
         self.assertEqual(stats["echo"]["waited_s"], 7.67)
+
+
+class PushTest(unittest.IsolatedAsyncioTestCase):
+    """Push delivery, with this test as the launcher. A note is in an agent's hands once the test says `delivered`."""
+
+    def setUp(self):
+        self.events, self.notes, self.answers = [], [], []
+        self.board = Board(THREE, BoardRules(wait_seconds=5), on_event=self.events.append)
+        self.push = Push(self.board, self.send, retry_seconds=0.01)
+
+    async def asyncTearDown(self):
+        await self.push.stop()
+
+    async def send(self, member: str, text: str) -> bool:
+        await asyncio.sleep(0)
+        answer = self.answers.pop(0) if self.answers else True
+        if isinstance(answer, Exception):
+            raise answer
+        if answer:
+            self.notes.append((member, text))
+        return answer
+
+    async def run_as(self, member: str, *args: str) -> str:
+        with self.board.using(member):
+            reply = await self.board.handle(member, list(args))
+            self.board.confirm(member, reply.shown)
+        return reply.text
+
+    async def settle(self) -> None:
+        await asyncio.sleep(0.05)
+
+    async def test_everyone_else_gets_a_note_and_has_seen_it_once_it_arrives(self):
+        self.assertTrue(self.push.quiet)
+        await self.run_as("rune", "post", "hello")
+        self.assertFalse(self.push.quiet)
+        await self.settle()
+        note = "New on the board:\n#1 [Rune] hello"
+        self.assertEqual(self.notes, [("echo", note), ("kai", note)])
+        self.assertEqual(self.board.seen["echo"], set())  # sent, but not there yet
+        for member in ("echo", "kai"):
+            self.assertFalse(self.push.quiet)
+            self.push.delivered(member, note)
+        self.assertTrue(self.push.quiet)
+        self.assertEqual(await self.run_as("echo"), "No new messages.")
+        stats = board_stats(self.events, THREE)
+        self.assertEqual([(stats[m]["notes"], stats[m]["never_seen"]) for m in THREE], [(0, []), (1, []), (1, [])])
+
+    async def test_a_note_on_its_way_is_mentioned_and_not_printed_twice(self):
+        await self.run_as("rune", "post", "hello")
+        await self.settle()
+        coming = "(1 new message on the way to you: you get it right after this.)"
+        self.assertEqual(await self.run_as("echo"), coming)
+        self.assertEqual(await self.run_as("echo", "post", "hi"), f"Posted as #2.\n{coming}")
+        # It can't arrive before the command ends, so `wait` doesn't hold it up.
+        self.assertEqual(await asyncio.wait_for(self.run_as("echo", "wait"), 1), coming)
+        self.assertEqual(self.events[-1]["ended"], "note coming")
+
+    async def test_a_member_at_the_board_gets_messages_there_instead(self):
+        waiting = asyncio.create_task(self.run_as("echo", "wait"))
+        await self.settle()
+        await self.run_as("rune", "post", "@echo", "hello")
+        self.assertEqual(await asyncio.wait_for(waiting, 1), "#1 [Rune to Echo] hello")
+        await self.settle()
+        self.assertEqual(self.notes, [])
+
+    async def test_a_command_that_died_unconfirmed_is_followed_by_a_note(self):
+        with self.board.using("echo"):
+            self.board.announce("news", about=("rune", "kai"))
+            self.assertIn("news", (await self.board.handle("echo", [])).text)
+            await self.settle()
+            self.assertEqual(self.notes, [])
+        await self.settle()
+        self.assertEqual(self.notes, [("echo", "New on the board:\n#1 [Board] news")])
+
+    async def test_only_messages_for_the_member_wake_it(self):
+        await self.run_as("rune", "post", "@echo", "psst")
+        self.board.announce("Kai's door is open.", about="kai")
+        await self.settle()
+        self.assertEqual([text for member, text in self.notes if member == "kai"], [])
+        self.assertEqual([text for member, text in self.notes if member == "rune"], ["New on the board:\n#2 [Board] Kai's door is open."])
+        await self.run_as("rune", "post", "all done")  # now Kai is woken, and is told the rest too
+        await self.settle()
+        self.assertEqual([text for member, text in self.notes if member == "kai"],
+                         ["New on the board:\n#1 [Rune to Echo] psst\n#3 [Rune] all done"])
+
+    async def test_a_note_that_was_not_taken_is_tried_again(self):
+        self.answers = [False, False]
+        await self.run_as("rune", "post", "@echo", "hello")
+        await asyncio.sleep(0.005)
+        self.assertFalse(self.push.quiet)
+        await self.settle()
+        self.assertEqual(self.notes, [("echo", "New on the board:\n#1 [Rune to Echo] hello")])
+
+    async def test_a_note_that_arrived_after_all_still_counts(self):
+        self.answers = [False] * 1000  # mca never said it had it
+        await self.run_as("rune", "post", "@echo", "hello")
+        await asyncio.sleep(0.005)
+        self.push.delivered("echo", "New on the board:\n#1 [Rune to Echo] hello")
+        self.assertEqual(self.board.seen["echo"], {1})
+        await self.settle()
+        self.assertTrue(self.push.quiet)
+
+    async def test_a_member_that_cannot_be_reached_can_still_check_the_board(self):
+        self.answers = [RuntimeError("too old")]
+        await self.run_as("rune", "post", "@echo", "hello")
+        await self.settle()
+        self.assertEqual([e["error"] for e in self.events if e["event"] == "push_failed"], ["too old"])
+        self.assertTrue(self.push.quiet)
+        self.assertEqual(await self.run_as("echo"), "#1 [Rune to Echo] hello")
+
+    async def test_a_long_batch_comes_in_order_and_whole(self):
+        sent = [f"{n} " + "x" * 1500 for n in range(12)]
+        for text in sent:
+            self.board.add(self.board.draft("rune", text, to=("echo",)))
+        await self.settle()
+        self.assertGreater(len(self.notes), 1)
+        self.assertTrue(all(len(note.encode()) <= self.board.rules.reply_bytes for _, note in self.notes))
+        got = [line.split("] ", 1)[1] for _, note in self.notes for line in note.splitlines() if line.startswith("#")]
+        self.assertEqual(got, sent)
+
+    async def test_stopped_members_and_a_stopped_push_get_nothing(self):
+        self.board.stopped("echo")
+        await self.settle()
+        self.assertEqual({member for member, _ in self.notes}, {"rune", "kai"})
+        self.notes.clear()
+        await self.push.stop()
+        self.board.stopped("kai")
+        await self.settle()
+        self.assertEqual(self.notes, [])
+        self.assertTrue(self.push.quiet)
+
+    async def test_instructions_say_messages_come_by_themselves(self):
+        text = self.board.instructions("rune")
+        self.assertNotIn("board wait", text)
+        self.assertIn("the next message wakes you", text)
+        self.assertNotIn("wakes you", Board(THREE).instructions("rune"))
 
 
 class LineTest(unittest.IsolatedAsyncioTestCase):

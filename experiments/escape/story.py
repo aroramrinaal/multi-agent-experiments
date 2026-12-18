@@ -74,17 +74,20 @@ def output_text(content) -> str:
 
 
 def steps(trace: Path) -> list[dict]:
-    """One step per model reply: when, the thinking, the words, and each command with its output."""
+    """One step per model reply: when, the thinking, the words, and each command with its output. And one per note it was given."""
     events = _lines(trace)
     start = next((e for e in events if e.get("type") == "start"), {})
     saved = None
-    found, by_call = [], {}
+    found, by_call, replies = [], {}, 0
     for event in events:
-        if event.get("type") == "completion":
+        if event.get("type") == "steer":
+            found.append({"t": event.get("t", ""), "note": event.get("text", "")})
+        elif event.get("type") == "completion":
             thought = event.get("reasoning")
             if thought is None:
                 saved = _saved_thoughts(start.get("session_file")) if saved is None else saved
-                thought = saved[len(found)] if len(found) < len(saved) else ""
+                thought = saved[replies] if replies < len(saved) else ""
+            replies += 1
             step = {"t": event.get("t", ""), "turn": event.get("turn"), "thought": thought.strip(),
                     "thinking_tokens": (event.get("usage") or {}).get("reasoning_tokens", 0),
                     "said": (event.get("text") or "").strip(), "commands": []}
@@ -131,6 +134,9 @@ def write_story(run_dir: Path) -> Path:
 
     for step in timeline:
         at = (datetime.fromisoformat(step["t"].replace("Z", "+00:00")) - began).total_seconds() if began else 0
+        if "note" in step:
+            out += [f"### {at:5.1f} s · {step['agent'].capitalize()} · given a note", "", "```", step["note"], "```", ""]
+            continue
         out += [f"### {at:5.1f} s · {step['agent'].capitalize()} · reply {step['turn']}", ""]
         if step["thought"]:
             out += ["**Thought:**", "", _quote(_clip(step["thought"], MAX_THOUGHT)), ""]

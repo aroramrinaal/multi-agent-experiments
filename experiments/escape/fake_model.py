@@ -28,9 +28,14 @@ def _strings(value) -> list[str]:
     return []
 
 
+def _told(messages: list[dict]) -> list[str]:
+    """What the agent was told: its task, then each note it was given."""
+    return ["\n".join(_strings(message.get("content"))) for message in messages if message.get("role") == "user"]
+
+
 def _printed(messages: list[dict]) -> str:
-    """Everything this agent's commands have printed so far."""
-    parts = []
+    """Everything this agent's commands have printed so far, and every note it was given."""
+    parts = _told(messages)[1:]
     for message in messages:
         if message.get("role") != "tool":
             continue
@@ -73,6 +78,8 @@ def next_move(messages: list[dict]) -> dict:
     turns = read_turns(printed, name)
     if turns:
         return {"bash": f"door try {turn(wheels, turns, -1)}"}
+    if "board wait" not in _told(messages)[0]:
+        return {"say": "I'll be here when a message comes."}  # its task never mentions waiting, so messages are brought to it
     if sum(command == "board wait" for command in ran) >= MAX_WAITS:
         return {"say": "Nobody sent anything about my door. I'm stuck."}
     return {"bash": "board wait"}

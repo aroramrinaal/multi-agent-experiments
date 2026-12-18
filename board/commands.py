@@ -34,7 +34,8 @@ async def run(board: Board, member: str, args: list[str], stdin: str | None = No
 
 def _read(board: Board, member: str) -> Reply:
     unread = board.unread(member)
-    reply = new_messages(unread, board.rules.reply_bytes, "" if unread else "No new messages.")
+    coming = _coming(board, member)
+    reply = new_messages(unread, board.rules.reply_bytes, "" if unread or coming else "No new messages.", coming)
     board.record(member, "read", all=False, offered=list(reply.shown))
     return reply
 
@@ -78,7 +79,13 @@ def _post(board: Board, member: str, args: list[str], stdin: str | None) -> Repl
         head += " Nobody else is left to read it."
     if unread:
         head += " You hadn't seen:"
-    return new_messages(unread, board.rules.reply_bytes, head)
+    return new_messages(unread, board.rules.reply_bytes, head, _coming(board, member))
+
+
+def _coming(board: Board, member: str) -> str:
+    """What to say about messages a note is already bringing, so they aren't printed twice."""
+    count = len(board.on_the_way(member))
+    return f"({count} new message{'' if count == 1 else 's'} on the way to you: you get {'it' if count == 1 else 'them'} right after this.)" if count else ""
 
 
 def _addresses(args: list[str]) -> tuple[list[str], list[str]]:
@@ -99,9 +106,10 @@ async def _wait(board: Board, member: str) -> Reply:
     try:
         try:
             async with asyncio.timeout(board.rules.wait_seconds):
-                while not called() and not board.alone(member):
+                while not called() and not board.alone(member) and not board.on_the_way(member):
                     await board.next_message()
-            ended = "message" if called() else "nobody left"
+            # A note can't arrive until this command is over, so it doesn't hold one up.
+            ended = "message" if called() else "note coming" if board.on_the_way(member) else "nobody left"
         except TimeoutError:
             ended = "timeout"
         unread = board.unread(member)
@@ -110,6 +118,7 @@ async def _wait(board: Board, member: str) -> Reply:
             head = f"Nothing new {'for you ' if unread else ''}after {board.rules.wait_seconds:g} seconds."
             head += " Sent to others:" if unread else ""
         foot = "Everyone else has stopped, so nobody is left to reply." if board.alone(member) else ""
+        foot = "\n".join(line for line in (_coming(board, member), foot) if line)
         reply = new_messages(unread, board.rules.reply_bytes, head, foot)
         offered = list(reply.shown)
         return reply
@@ -128,4 +137,4 @@ def _wrong_usage(board: Board, member: str) -> Reply:
 
 
 def _usage(board: Board, member: str) -> str:
-    return usage(member, board.members, board.rules.wait_seconds)
+    return usage(member, board.members, board.rules.wait_seconds, pushed=board.push is not None)

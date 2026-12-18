@@ -2,6 +2,9 @@
 
 This is the only file that knows mca's flags. mca is the installed command (or $MCA_BIN); none of
 its code is in this repo. The flags are explained in mca's docs/features/HEADLESS.md.
+
+A worker with `wait_for_messages_s` can be woken: it stays open after its final answer, and
+`send_note` gives it a message at any time.
 """
 
 from __future__ import annotations
@@ -13,6 +16,7 @@ import signal
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import AsyncIterator
 
 
 def mca_command() -> str:
@@ -23,6 +27,17 @@ def new_session_id() -> str:
     """A fresh session ID in mca's own form, so the launcher knows it before the run starts."""
     done = subprocess.run([mca_command(), "sessions", "new-id"], capture_output=True, text=True, check=True)
     return done.stdout.strip()
+
+
+# What mca must support for `wait_for_messages_s` and `send_note`.
+NOTE_FEATURES = ("steer-events", "steer-note", "wait-for-messages")
+
+
+def missing_features(wanted: tuple[str, ...]) -> list[str]:
+    """Which of these headless features the installed mca doesn't have."""
+    done = subprocess.run([mca_command(), "info", "--json"], capture_output=True, text=True, check=True)
+    has = json.loads(done.stdout).get("headless", {}).get("features", [])
+    return [feature for feature in wanted if feature not in has]
 
 
 @dataclass
@@ -41,7 +56,9 @@ class SealedWorker:
     model: str | None = None      # an mca model alias or ID; None uses mca's default
     effort: str | None = None     # reasoning effort, from the model's levels; None uses its default
     endpoint: str | None = None   # a stand-in Chat Completions URL (the fake model)
+    wait_for_messages_s: int | None = None  # how long a final answer keeps it open for notes; None ends it at once
     tags: dict[str, str] = field(default_factory=dict)
+    idle: bool = False            # it has answered and is waiting for a note; kept up to date by `events`
     session_id: str = ""
     process: asyncio.subprocess.Process | None = None
 
@@ -71,6 +88,8 @@ class SealedWorker:
             args += ["--model", self.model]
         if self.effort:
             args += ["--effort", self.effort]
+        if self.wait_for_messages_s:
+            args += ["--wait-for-messages", f"{self.wait_for_messages_s}s"]
         if self.endpoint:
             args += ["--provider", "openrouter", "--endpoint", self.endpoint]
         return [*args, "-"]  # the task comes on stdin
@@ -96,6 +115,47 @@ class SealedWorker:
     @property
     def running(self) -> bool:
         return self.process is not None and self.process.returncode is None
+
+    async def events(self) -> AsyncIterator[dict]:
+        """Its trace, event by event as it is written, until it has stopped."""
+        with self.trace.open("r", encoding="utf-8", errors="replace") as trace:
+            rest = ""
+            while True:
+                running = self.running  # asked first, so its last words aren't missed
+                chunk = trace.read()
+                if not chunk:
+                    if not running:
+                        return
+                    await asyncio.sleep(0.05)
+                    continue
+                *whole, rest = (rest + chunk).split("\n")
+                for text in whole:
+                    try:
+                        event = json.loads(text)
+                    except ValueError:
+                        continue
+                    if event.get("type") in ("wait_start", "wait_end"):
+                        self.idle = event["type"] == "wait_start"
+                    yield event
+
+    async def send_note(self, text: str) -> bool:
+        """Give it a message without interrupting. It reads it after the commands it is running, or is woken by it.
+
+        True: mca has it, and a `steer` event in the trace will say when the agent got it. False: not
+        now, since it is still starting or just ending. An error means it can't be done.
+        """
+        steer = await asyncio.create_subprocess_exec(
+            mca_command(), "steer", "--note", "--json", self.session_id, "-", env={**os.environ, **self.env},
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+        out, err = await steer.communicate(text.encode())
+        try:
+            status = json.loads(out)["status"]
+        except (ValueError, KeyError, TypeError):
+            raise RuntimeError(f"mca steer failed: {err.decode(errors='replace').strip()[:300]}") from None
+        if status == "incompatible":
+            raise RuntimeError("This mca is too old to take notes.")
+        return status == "buffered"
 
     async def stop(self, grace_s: float = 20) -> None:
         """SIGTERM is mca's clean stop: it writes the session and its result first."""
@@ -135,6 +195,7 @@ def read_trace(path: Path) -> dict:
         "error": result.get("error"),
         "answer": result.get("answer"),
         "cost": cost,
+        "idle_s": round((result.get("waits") or {}).get("waited_ms", 0) / 1000, 2),
         "cost_complete": (result.get("cost") or {}).get("complete"),
         "turns": result.get("turns", len(completions)),
         "tool_calls": result.get("tool_calls", sum(1 for e in events if e.get("type") == "tool_call")),

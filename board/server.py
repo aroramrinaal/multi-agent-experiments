@@ -71,6 +71,10 @@ class BoardServer:
         shutil.rmtree(self.folder, ignore_errors=True)
 
     async def _serve(self, member: str, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        with self.board.using(member):
+            await self._answer(member, reader, writer)
+
+    async def _answer(self, member: str, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         connection = asyncio.current_task()
         assert connection
         self._connections.add(connection)

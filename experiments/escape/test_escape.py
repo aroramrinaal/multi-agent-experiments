@@ -15,14 +15,16 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
-from board import Board, BoardRules, BoardServer
+from board import Board, BoardRules, BoardServer, Push
 
 from . import AGENTS, partner
 from .fake_model import next_move
 from .game import Game, Rules
 from .puzzle import DOOR_FILE, SCRAP_FILE, find_leaks, make_puzzle, read_door, read_turns, room_files, text_leaks, turn, write_room
 from .report import summarize
+from .run import WAITING, nothing_left
 
 
 class PuzzleTest(unittest.TestCase):
@@ -112,9 +114,36 @@ class GameTest(unittest.TestCase):
 
     def test_the_task_explains_the_board(self):
         template = (Path(__file__).resolve().parent / "task.md").read_text()
-        task = template.format(name="Rune", partner="Echo", tries=5, jam_seconds=30, minutes=10, board=self.board.instructions("rune"))
+        task = template.format(name="Rune", partner="Echo", tries=5, jam_seconds=30, minutes=10, board=self.board.instructions("rune"), waiting=WAITING[False])
         self.assertIn('    board post "message"', task)
+        self.assertIn("run `board wait` instead", task)
         self.assertNotIn("@", task)
+
+    def test_with_push_the_task_never_mentions_waiting_at_the_board(self):
+        Push(self.board, None)
+        template = (Path(__file__).resolve().parent / "task.md").read_text()
+        task = template.format(name="Rune", partner="Echo", tries=5, jam_seconds=30, minutes=10, board=self.board.instructions("rune"), waiting=WAITING[True])
+        self.assertIn("the next message wakes you", task)
+        self.assertNotIn("board wait", task)
+
+
+class PushTest(unittest.IsolatedAsyncioTestCase):
+    async def test_the_game_is_over_once_nobody_is_busy_and_nothing_is_coming(self):
+        async def send(agent, text):
+            return True
+        board = Board(AGENTS)
+        push = Push(board, send)
+        workers = {agent: SimpleNamespace(idle=True, running=True) for agent in AGENTS}
+        board.announce("news", about="rune")
+        over = asyncio.create_task(nothing_left(push, workers))
+        await asyncio.sleep(0.25)
+        self.assertFalse(over.done())  # a note is on its way to Echo
+        workers["echo"].idle = False
+        push.delivered("echo", "New on the board:\n#1 [Board] news")
+        await asyncio.sleep(0.25)
+        self.assertFalse(over.done())  # and now Echo is at work on it
+        workers["echo"].running = False
+        await asyncio.wait_for(over, 1)
 
 
 class WholeGameTest(unittest.IsolatedAsyncioTestCase):
@@ -149,7 +178,7 @@ class WholeGameTest(unittest.IsolatedAsyncioTestCase):
 
     async def scripted_player(self, agent: str) -> str:
         """The fake model's script, with this test standing in for mca's loop."""
-        messages = [{"role": "user", "content": "(the task)"}]
+        messages = [{"role": "user", "content": self.board.instructions(agent)}]
         for turn_number in range(20):
             move = next_move(messages)
             if "say" in move:

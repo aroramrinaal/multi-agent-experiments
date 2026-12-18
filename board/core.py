@@ -10,14 +10,18 @@ import asyncio
 import json
 import re
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable, Iterable
+from typing import TYPE_CHECKING, Callable, Iterable, Iterator
 
 from . import commands, guide
 from .message import BOARD, Message
 from .reply import Reply, fits
+
+if TYPE_CHECKING:
+    from .push import Push
 
 
 @dataclass(frozen=True)
@@ -49,6 +53,8 @@ class Board:
         self.messages: list[Message] = []
         self.seen: dict[str, set[int]] = {member: set() for member in self.members}
         self.gone: set[str] = set()  # members that have stopped
+        self.at_board = {member: 0 for member in self.members}  # `board` commands each member has running
+        self.push: Push | None = None  # push delivery, if the launcher set it up
         self._changed = asyncio.Event()
         self.record(BOARD, "start", members=list(self.members), wait_seconds=self.rules.wait_seconds)
 
@@ -87,16 +93,27 @@ class Board:
 
     def instructions(self, member: str) -> str:
         """How to use the board, for this member's task file. Every experiment uses these words."""
-        return guide.instructions(member, self.members, self.rules.wait_seconds)
+        return guide.instructions(member, self.members, self.rules.wait_seconds, pushed=self.push is not None)
 
     # --- for the members, through the server ---
+
+    @contextmanager
+    def using(self, member: str) -> Iterator[None]:
+        """Around a whole `board` command, until its client has confirmed or gone. Nothing is pushed to the member meanwhile."""
+        self.at_board[member] += 1
+        try:
+            yield
+        finally:
+            self.at_board[member] -= 1
+            if self.push:
+                self.push.check(member)
 
     async def handle(self, member: str, args: list[str], stdin: str | None = None) -> Reply:
         """One `board ...` command from `member`."""
         return await commands.run(self, member, args, stdin)
 
     def confirm(self, member: str, numbers: Iterable[int]) -> None:
-        """The member's client has printed these messages."""
+        """The member has been given these messages: its client printed them, or a note brought them."""
         fresh = sorted(set(numbers) - self.seen[member])
         if fresh:
             self.seen[member].update(fresh)
@@ -105,7 +122,12 @@ class Board:
     # --- for the commands ---
 
     def unread(self, member: str) -> list[Message]:
-        return [m for m in self.messages if m.is_news_to(member) and m.n not in self.seen[member]]
+        """News the member hasn't seen, less what a note is already bringing."""
+        known = self.seen[member] | self.on_the_way(member)
+        return [m for m in self.messages if m.is_news_to(member) and m.n not in known]
+
+    def on_the_way(self, member: str) -> set[int]:
+        return self.push.on_the_way(member) if self.push else set()
 
     def alone(self, member: str) -> bool:
         """Whether everyone else has stopped."""
@@ -116,17 +138,16 @@ class Board:
         return Message(n=len(self.messages) + 1, author=author, text=text, at=self.elapsed(), **details)
 
     def add(self, message: Message) -> Message:
-        """The one place a message joins the board.
-
-        Push delivery would start here: tell the launcher about `message`, for each member it
-        `wakes`, and call `confirm` once that member has been given it.
-        """
+        """The one place a message joins the board."""
         self.messages.append(message)
         kind = "announce" if message.author == BOARD else "post"
         extra = {key: list(members) for key, members in (("to", message.to), ("about", message.about)) if members}
         self.record(message.author, kind, n=message.n, text=message.text, **extra)
         self._changed.set()  # wakes everyone now waiting; later waits get the fresh event
         self._changed = asyncio.Event()
+        if self.push:
+            for member in self.members:
+                self.push.check(member)
         return message
 
     async def next_message(self) -> None:

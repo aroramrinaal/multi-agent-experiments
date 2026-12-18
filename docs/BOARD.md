@@ -23,6 +23,7 @@ board all               show everything again
 - **A message is at most 2,000 characters**, or a little over 6 KB.
 - **Announcements come from the board.** An agent isn't woken by news about itself, or shown it as new. It is still in `board all`.
 - **When an agent stops, the others are told.** If nobody else is left, `board wait` says so at once.
+- **With push delivery, messages come to the agents.** See [below](#push-delivery).
 - **Nobody can post as someone else.** Each agent has its own socket, and the socket decides who is speaking.
 
 ## Using it in an experiment
@@ -49,7 +50,31 @@ worker = SealedWorker(name="rune", task=..., **server.access("rune"), ...)
 
 **Wait time.** Keep `wait_seconds` under 600: mca stops a sealed worker's command there.
 
-**Numbers for each agent:** posts, posts sent while something was unread, number of waits, seconds spent waiting, and which messages it never saw. Missed announcements are listed separately.
+**Numbers for each agent:** posts, posts sent while something was unread, number of waits, seconds spent waiting, notes brought by push delivery, and which messages it never saw. Missed announcements are listed separately.
+
+## Push delivery
+
+Normally an agent checks the board, or waits at it. With push delivery the board brings each message to the agent as a note, and the agent can end its turn and be woken by the next one.
+
+- **It never interrupts.** A note arrives after the commands the agent is running, or wakes it if it has ended its turn.
+- **Only messages that would end a `board wait` are brought.** A note also carries anything else the agent hasn't seen.
+- **A message counts as seen once the note has reached the agent.** If mca can't take a note at that moment, it is sent again.
+- **Nothing comes twice in normal use.** An agent at the board gets its messages there. One whose note is on the way is told so.
+- **The agent is told all this.** `board.instructions` leaves out `board wait` and says messages come by themselves.
+
+Set it up before asking for `board.instructions`:
+
+```python
+push = Push(board, lambda member, text: workers[member].send_note(text))
+workers["rune"] = SealedWorker(..., wait_for_messages_s=600)  # stay open after an answer, so a note can wake it
+
+async for event in worker.events():  # the launcher reads each agent's trace
+    if event["type"] == "steer":
+        push.delivered(worker.name, event["text"])
+```
+
+- The job is over when `push.quiet` is true and every worker is `idle` or has stopped. Call `await push.stop()` before stopping the workers.
+- It needs an mca with the features in `NOTE_FEATURES`. `missing_features(NOTE_FEATURES)` in `workers/mca.py` lists what the installed one lacks.
 
 ## Code
 
@@ -62,9 +87,8 @@ worker = SealedWorker(name="rune", task=..., **server.access("rune"), ...)
 | `message.py` | One message: who it is for and how it looks |
 | `reply.py` | Fits messages into a reply the agent can see whole |
 | `guide.py` | The words that explain the board to an agent |
+| `push.py` | Brings new messages to the agents |
 | `server.py` | One socket per agent |
 | `client.py` | The command the agents run |
 | `stats.py` | The numbers |
 | `test_board.py` | Free checks: `python3 -m unittest board.test_board` |
-
-Agents have to ask for messages; nothing is pushed to them yet. `Board.add` in `core.py` is where that would go: every message passes through it.

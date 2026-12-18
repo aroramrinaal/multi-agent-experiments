@@ -55,6 +55,7 @@ def summarize(run_dir: Path) -> dict:
             "messages": talk[agent]["posts"],
             "board": talk[agent],
             "cost": trace["cost"],
+            "idle_s": trace["idle_s"],
             "stop_reason": trace["stop_reason"],
             "turns": trace["turns"],
             "tool_calls": trace["tool_calls"],
@@ -78,6 +79,7 @@ def summarize(run_dir: Path) -> dict:
         "run": run_dir.name,
         "fake_model": run.get("fake_model"),
         "seed": run.get("seed"),
+        "push": bool(run.get("push")),
         "ended_because": run.get("ended_because"),
         "duration_s": run.get("duration_s"),
         "outcome": {2: "both out", 1: "one out", 0: "nobody out"}[len(out)],
@@ -92,7 +94,7 @@ def show(summary: dict) -> str:
     seconds = lambda value: "-" if value is None else f"{value:.1f} s"
     lines = [
         "",
-        f"The Escape · {summary['run']}" + (" · fake model" if summary["fake_model"] else ""),
+        f"The Escape · {summary['run']}" + (" · fake model" if summary["fake_model"] else "") + (" · push" if summary["push"] else ""),
         f"Result: {summary['outcome']}. Ended because: {summary['ended_because'] or 'unknown'}, after {seconds(summary['duration_s'])}.",
         "",
         f"{'':6}  {'door':6}  {'opened':>8}  {'wrong':>5}  {'posts':>5}  {'turns':>5}  {'cost':>8}  stopped",
@@ -102,10 +104,11 @@ def show(summary: dict) -> str:
             f"{agent.capitalize():6}  {'OPEN' if a['escaped'] else 'locked':6}  {seconds(a['escaped_at_s']):>8}  "
             f"{a['wrong_guesses']:>5}  {a['messages']:>5}  {a['turns']:>5}  ${a['cost'] or 0:>7.4f}  {a['stop_reason'] or 'no result'}"
         )
-    lines += ["", f"{'board':6}  {'posts':>5}  {'sent while unread':>17}  {'waits':>5}  {'waited':>8}  never seen"]
+    lines += ["", f"{'board':6}  {'posts':>5}  {'sent while unread':>17}  {'waits':>5}  {'waited':>8}  {'notes':>5}  {'idle':>8}  never seen"]
     for agent, a in summary["agents"].items():
         b = a["board"]
         lines.append(f"{agent.capitalize():6}  {b['posts']:>5}  {b['posts_while_unread']:>17}  {b['waits']:>5}  {seconds(b['waited_s']):>8}  "
+                     f"{b['notes']:>5}  {seconds(a['idle_s']):>8}  "
                      + (", ".join(f"#{n}" for n in b["never_seen"]) or "-"))
     lines += ["", f"Total: ${summary['cost']:.4f}, {summary['messages']} messages on the board."]
     lines += [f"Note: {note}" for note in summary["notes"]]

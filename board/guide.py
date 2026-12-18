@@ -3,13 +3,20 @@
 from __future__ import annotations
 
 
-def usage(member: str, members: tuple[str, ...], wait_seconds: float) -> str:
-    return f"Usage:\n{_commands(member, members, wait_seconds)}"
+PUSHED = (
+    "You don't have to check for messages or wait for them. Each new one is brought to you as a relayed note, between your "
+    "commands. If you have nothing to do until someone writes, just end your turn: the next message wakes you, and only a message does."
+)
 
 
-def instructions(member: str, members: tuple[str, ...], wait_seconds: float) -> str:
+def usage(member: str, members: tuple[str, ...], wait_seconds: float, pushed: bool = False) -> str:
+    return f"Usage:\n{_commands(member, members, wait_seconds, pushed)}"
+
+
+def instructions(member: str, members: tuple[str, ...], wait_seconds: float, pushed: bool = False) -> str:
     return (
-        f"{_commands(member, members, wait_seconds)}\n\n"
+        f"{_commands(member, members, wait_seconds, pushed)}\n\n"
+        + (f"{PUSHED}\n\n" if pushed else "") +
         "If a message has several lines, or contains double quotes, backticks or `$`, send it this way so the shell leaves it alone:\n\n"
         "    board post - <<'EOF'\n"
         "    your message\n"
@@ -17,13 +24,15 @@ def instructions(member: str, members: tuple[str, ...], wait_seconds: float) -> 
     )
 
 
-def _commands(member: str, members: tuple[str, ...], wait_seconds: float) -> str:
+def _commands(member: str, members: tuple[str, ...], wait_seconds: float, pushed: bool) -> str:
     rows = [
         ("board", "show new messages"),
         ('board post "message"', "send a message, and show any you hadn't seen"),
         ("board wait", f"wait up to {wait_seconds:g} seconds for a new message"),
         ("board all", "show everything again"),
     ]
+    if pushed:  # `board wait` still works, but nobody needs it
+        rows = [row for row in rows if row[0] != "board wait"]
     if len(members) > 2:
         other = next(m for m in members if m != member)
         rows.insert(2, (f'board post @{other} "message"',

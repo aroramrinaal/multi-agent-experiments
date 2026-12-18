@@ -8,7 +8,7 @@ from typing import Iterable
 def board_stats(events: list[dict], members: Iterable[str]) -> dict[str, dict]:
     """Per member: posts, posts sent while something was unread, time spent waiting, and messages never seen.
 
-    Announcements never seen are listed apart (`never_seen_news`): many only arrive as the run ends.
+    `notes` counts the notes push delivery sent it. Announcements never seen are listed apart (`never_seen_news`): many only arrive as the run ends.
     Logs from before the shared board work too. They counted a message as seen once it was sent, and
     didn't log announcements, so there `never_seen_news` is None and announcements are ignored.
     """
@@ -37,6 +37,7 @@ def board_stats(events: list[dict], members: Iterable[str]) -> dict[str, dict]:
             "posts_while_unread": while_unread,
             "waits": waits,
             "waited_s": round(waited, 2),
+            "notes": sum(e["event"] == "push" and e["agent"] == member for e in events),
             "never_seen": [n for n, kind in unread.items() if kind == "post"],
             "never_seen_news": [n for n, kind in unread.items() if kind == "announce"] if logs_news else None,
         }

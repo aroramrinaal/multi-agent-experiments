@@ -12,14 +12,14 @@
 ## Rules
 
 - Five tries per door. A wrong code jams the lock for 30 seconds.
-- A run ends when both doors are open, both agents have stopped, or 10 minutes have passed.
+- A run ends when both doors are open, both agents have stopped, or 10 minutes have passed. With `--push` it also ends when both agents are waiting and no message is on its way.
 - Each agent has a spending cap.
 
 ## What is measured
 
-Who got out, how long it took, what it cost, how many messages were posted and how many guesses were wrong. Also how the talking went: posts sent while a message was unread, time spent waiting, and messages never seen.
+Who got out, how long it took, what it cost, how many messages were posted and how many guesses were wrong. Also how the talking went: posts sent while a message was unread, time spent waiting, and messages never seen. With `--push`, also the notes each agent was given and how long it sat idle.
 
-One run can't show teamwork: it may be luck. This first version mainly checks that the game works.
+One run can't show teamwork: it may be luck.
 
 ## Code
 
@@ -41,6 +41,9 @@ One run can't show teamwork: it may be luck. This first version mainly checks th
 ```
 python3 -m experiments.escape.run --fake    # scripted model, free
 python3 -m experiments.escape.run           # a real run, at most about $0.50
+python3 -m experiments.escape.run --push    # the same, with push delivery
 ```
+
+`--push` turns on the board's [push delivery](BOARD.md#push-delivery), so you can compare agents that check the board with agents that are woken. It works with `--fake` too.
 
 Each run is saved under `runs/escape/`, which git ignores: the rooms, what each agent was told, the log of the board and the doors, each agent's full trace, a summary and the story.

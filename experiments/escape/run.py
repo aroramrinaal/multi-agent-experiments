@@ -2,6 +2,7 @@
 
     python3 -m experiments.escape.run --fake     # scripted model, costs nothing
     python3 -m experiments.escape.run            # one real run
+    python3 -m experiments.escape.run --push     # the same, but messages wake the agents
 
 Each run gets its own folder under runs/escape/:
 
@@ -26,8 +27,8 @@ import sys
 import time
 from pathlib import Path
 
-from board import Board, BoardRules, BoardServer
-from workers.mca import SealedWorker, mca_command
+from board import Board, BoardRules, BoardServer, Push
+from workers.mca import NOTE_FEATURES, SealedWorker, mca_command, missing_features
 
 from . import AGENTS, partner
 from .fake_model import FakeModel
@@ -38,6 +39,11 @@ from .story import command_text, write_story
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
+
+WAITING = {  # the rule in task.md about having nothing to do, without and with --push
+    False: "While a door is still locked, don't end your turn to wait: run `board wait` instead. Ending your turn ends the game for you.",
+    True: "The game is over if you have both ended your turn and no message is on its way.",
+}
 
 
 def options() -> argparse.Namespace:
@@ -50,6 +56,7 @@ def options() -> argparse.Namespace:
     parser.add_argument("--tries", type=int, default=5, help="door tries per agent (default: %(default)s)")
     parser.add_argument("--jam", type=float, default=30, help="seconds the lock jams after a wrong code (default: %(default)s)")
     parser.add_argument("--wait", type=float, default=45, help="seconds `board wait` holds on; keep it under 600, where mca stops a command (default: %(default)s)")
+    parser.add_argument("--push", action="store_true", help="bring each message to the agents, who then needn't check the board or wait at it")
     parser.add_argument("--linger", type=float, default=60, help="seconds the agents get to finish once both doors are open (default: %(default)s)")
     parser.add_argument("--runs-dir", type=Path, default=REPO / "runs" / "escape", help="where runs are saved (default: runs/escape/)")
     parser.add_argument("--effort", help="reasoning effort for both agents, from the model's levels (default: the model's own)")
@@ -77,6 +84,8 @@ def printer(verbose: bool):
             what = f'tried {event["code"] or "(nothing)"}: {outcome} ({event["tries_left"]} tries left)'
         elif kind == "all_open":
             who, what = GAME, "both doors are open"
+        elif kind == "push_failed":
+            what = f'can\'t be sent messages: {event["error"]}'
         elif not verbose:
             return
         elif kind == "wait":
@@ -85,6 +94,8 @@ def printer(verbose: bool):
             what = "read the board"
         elif kind == "seen":
             what = "has now seen " + ", ".join(f"#{n}" for n in event["messages"])
+        elif kind == "push":
+            what = "is being brought " + ", ".join(f"#{n}" for n in event["messages"])
         elif kind == "status":
             what = "checked the door"
         elif kind == "refused":
@@ -95,39 +106,32 @@ def printer(verbose: bool):
     return on_event
 
 
-async def follow(game: Game, worker: SealedWorker) -> None:
-    """Show an agent's thinking, words and commands as its trace grows."""
+async def follow(game: Game, worker: SealedWorker, quiet: bool) -> None:
+    """Go through an agent's trace as it grows: show its thinking, words and commands, and note each message it is given."""
     def shorten(text: str, limit: int = 400) -> str:
         text = " ".join(text.split())
         return text[:limit] + ("…" if len(text) > limit else "")
 
-    def show(event: dict) -> None:
-        if event.get("type") != "completion":
-            return
+    async for event in worker.events():
         said = []
-        if event.get("reasoning"):
-            said.append(f'thinks: {shorten(event["reasoning"])}')
-        if event.get("text"):
-            said.append(f'says: {shorten(event["text"])}')
-        said += [f"runs: {shorten(command_text(call), 160)}" for call in event.get("tool_calls") or []]
-        for what in said:
+        if event.get("type") == "steer":
+            if game.board.push:
+                game.board.push.delivered(worker.name, event["text"])
+            said.append(f'is given: {shorten(event["text"])}')
+        elif event.get("type") == "completion":
+            if event.get("reasoning"):
+                said.append(f'thinks: {shorten(event["reasoning"])}')
+            if event.get("text"):
+                said.append(f'says: {shorten(event["text"])}')
+            said += [f"runs: {shorten(command_text(call), 160)}" for call in event.get("tool_calls") or []]
+        for what in () if quiet else said:
             print(line(game.board.elapsed(), worker.name, f"  {what}"), flush=True)
 
-    with worker.trace.open("r", encoding="utf-8", errors="replace") as trace:
-        rest = ""
-        while True:
-            chunk = trace.read()
-            if not chunk:
-                if not worker.running:
-                    return
-                await asyncio.sleep(0.25)
-                continue
-            *whole, rest = (rest + chunk).split("\n")
-            for text in whole:
-                try:
-                    show(json.loads(text))
-                except ValueError:
-                    continue
+
+async def nothing_left(push: Push, workers: dict[str, SealedWorker]) -> None:
+    """With push delivery an agent that has answered stays open. Hold on until none is busy and no message is coming."""
+    while not (push.quiet and all(worker.idle or not worker.running for worker in workers.values())):
+        await asyncio.sleep(0.1)
 
 
 async def watch(game: Game, workers: dict[str, SealedWorker], limit_s: float, linger_s: float, stop: asyncio.Event) -> str:
@@ -141,6 +145,8 @@ async def watch(game: Game, workers: dict[str, SealedWorker], limit_s: float, li
     exits = [asyncio.create_task(until_exit(worker)) for worker in workers.values()]
     opened = asyncio.create_task(game.all_open.wait())
     stopped = asyncio.create_task(stop.wait())
+    push = game.board.push
+    finished = asyncio.create_task(nothing_left(push, workers) if push else asyncio.Event().wait())  # without push, agents end by themselves
 
     async def running_after(seconds: float, *enders: asyncio.Task) -> set[asyncio.Task]:
         """Wait until every agent has stopped, an ender fires or the time is up. Returns the agents still running."""
@@ -153,17 +159,21 @@ async def watch(game: Game, workers: dict[str, SealedWorker], limit_s: float, li
         return pending
 
     try:
-        running = await running_after(limit_s, opened, stopped)
+        running = await running_after(limit_s, opened, stopped, finished)
         if opened.done() and not stopped.done():
-            await running_after(linger_s, stopped)  # both are out: let the agents notice and finish by themselves
+            await running_after(linger_s, stopped, finished)  # both are out: let the agents notice and finish by themselves
         if stopped.done():
             return "stopped by you"
         if opened.done():
             return "both doors open"
+        if finished.done() and running:
+            return "both agents were waiting and no message was coming"
         return "time ran out" if running else "both agents stopped"
     finally:
-        for task in (opened, stopped):
+        for task in (opened, stopped, finished):
             task.cancel()
+        if push:
+            await push.stop()
         for worker in workers.values():
             await worker.stop()
         await asyncio.gather(*exits, return_exceptions=True)
@@ -173,12 +183,15 @@ async def play(args: argparse.Namespace) -> int:
     if not shutil.which(mca_command()):
         print(f"Can't find `{mca_command()}`. Install mca, or set MCA_BIN to its path.")
         return 2
+    if args.push and (missing := missing_features(NOTE_FEATURES)):
+        print(f"--push needs a newer mca: `{mca_command()}` lacks {', '.join(missing)}. Run `mca update`, or set MCA_BIN.")
+        return 2
 
     puzzle = make_puzzle(args.seed)
     rules = Rules(tries=args.tries, jam_seconds=args.jam)
     board_rules = BoardRules(wait_seconds=args.wait)
     limit_s = round(args.minutes * 60)
-    run_id = time.strftime("%Y%m%d-%H%M%S") + f"-seed{args.seed}" + ("-fake" if args.fake else "")
+    run_id = time.strftime("%Y%m%d-%H%M%S") + f"-seed{args.seed}" + ("-push" if args.push else "") + ("-fake" if args.fake else "")
     run_dir = (args.runs_dir / run_id).resolve()
     rooms = {agent: run_dir / "rooms" / agent for agent in AGENTS}
     for agent, room in rooms.items():
@@ -192,7 +205,7 @@ async def play(args: argparse.Namespace) -> int:
 
     settings = {
         "experiment": "escape", "run": run_id, "seed": args.seed, "fake_model": args.fake,
-        "model": None if args.fake else args.model, "effort": None if args.fake else args.effort, "max_cost_per_agent": args.max_cost, "limit_s": limit_s,
+        "model": None if args.fake else args.model, "effort": None if args.fake else args.effort, "max_cost_per_agent": args.max_cost, "limit_s": limit_s, "push": args.push,
         "rules": {"tries": rules.tries, "jam_seconds": rules.jam_seconds, "wait_seconds": board_rules.wait_seconds},
     }
     save_settings = lambda: (run_dir / "run.json").write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
@@ -202,13 +215,15 @@ async def play(args: argparse.Namespace) -> int:
     game = Game(puzzle, board, rules)
     server = BoardServer(board, commands={"door": game.door})
     fake = FakeModel() if args.fake else None
+    workers: dict[str, SealedWorker] = {}
+    if args.push:
+        Push(board, lambda member, text: workers[member].send_note(text))
     template = (HERE / "task.md").read_text(encoding="utf-8")
 
-    workers = {}
     for agent in AGENTS:
         task = template.format(
             name=agent.capitalize(), partner=partner(agent).capitalize(), tries=rules.tries,
-            jam_seconds=f"{rules.jam_seconds:g}", board=board.instructions(agent), minutes=f"{args.minutes:g}",
+            jam_seconds=f"{rules.jam_seconds:g}", board=board.instructions(agent), waiting=WAITING[args.push], minutes=f"{args.minutes:g}",
         )
         (run_dir / f"{agent}.task.md").write_text(task, encoding="utf-8")
         access = server.access(agent)  # its own line to the board, and the `board` and `door` commands
@@ -222,6 +237,7 @@ async def play(args: argparse.Namespace) -> int:
             model=None if fake else args.model,
             effort=None if fake else args.effort,
             endpoint=fake.endpoint if fake else None,
+            wait_for_messages_s=limit_s if args.push else None,
             tags={"experiment": "escape", "run": run_id, "role": agent},
         )
 
@@ -248,7 +264,7 @@ async def play(args: argparse.Namespace) -> int:
             fake.start()
         for worker in workers.values():
             await worker.start()
-        followers = [] if args.quiet else [asyncio.create_task(follow(game, worker)) for worker in workers.values()]
+        followers = [asyncio.create_task(follow(game, worker, args.quiet)) for worker in workers.values()]
         ended_because = await watch(game, workers, backstop_s, args.linger, stop)
         await asyncio.gather(*followers, return_exceptions=True)  # let them print what is left
     finally:

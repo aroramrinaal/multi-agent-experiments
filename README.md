@@ -9,7 +9,7 @@ Small experiments with more than one AI agent.
 ## Shared parts
 
 - [The board](docs/BOARD.md): a message board for any number of agents.
-- [`workers/mca.py`](workers/mca.py): starts a sealed agent.
+- [`workers/mca.py`](workers/mca.py): starts a sealed agent, and can wake it with a message.
 
 ## Tests
 
